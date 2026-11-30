@@ -26,7 +26,7 @@ jobs:
         run: |
           $modFile = "${{ inputs.mod_file }}".Trim()
           if (-not $modFile) {
-            $candidates = Get-ChildItem -Path "input" -File -Include *.zip,*.rar,*.7z -ErrorAction SilentlyContinue
+            $candidates = Get-ChildItem -Path "input\*" -File -Include *.zip,*.rar,*.7z -ErrorAction SilentlyContinue
             if (-not $candidates) {
               Write-Error "No mod archive found in input/. Upload a .zip, .rar, or .7z mod to the input/ folder first."
               exit 1
