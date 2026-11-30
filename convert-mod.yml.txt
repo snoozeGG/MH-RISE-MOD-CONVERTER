@@ -1,0 +1,147 @@
+name: Convert MHR PC Mod to Switch (mhrise-recomp)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mod_file:
+        description: "Path to mod archive in repo (leave blank to auto-pick from input/)"
+        required: false
+        default: ""
+      output_name:
+        description: "Output zip name (without .zip)"
+        required: false
+        default: "mhr-switch-mod"
+
+jobs:
+  convert:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate and extract PC mod archive
+        id: extract
+        shell: pwsh
+        run: |
+          $modFile = "${{ inputs.mod_file }}".Trim()
+          if (-not $modFile) {
+            $candidates = Get-ChildItem -Path "input" -File -Include *.zip,*.rar,*.7z -ErrorAction SilentlyContinue
+            if (-not $candidates) {
+              Write-Error "No mod archive found in input/. Upload a .zip, .rar, or .7z mod to the input/ folder first."
+              exit 1
+            }
+            $modFile = $candidates[0].FullName
+          }
+          if (-not (Test-Path $modFile)) {
+            Write-Error "Mod file not found: $modFile"
+            exit 1
+          }
+
+          Write-Host "Using mod archive: $modFile"
+          New-Item -ItemType Directory -Force -Path "work/extracted" | Out-Null
+          7z x "$modFile" -o"work/extracted" -y | Out-Null
+
+          $stmDir = Get-ChildItem -Path "work/extracted" -Directory -Recurse |
+            Where-Object { $_.FullName -match 'natives[\\/]STM$' } |
+            Select-Object -First 1
+
+          if (-not $stmDir) {
+            Write-Error "Could not find a natives/STM folder inside the archive. Make sure you uploaded a loose / Fluffy Mod Manager version (not a .pak)."
+            exit 1
+          }
+
+          # Warn if pre-Sunbreak meshes are detected
+          $oldMeshes = Get-ChildItem -Path $stmDir.FullName -Recurse -File -Filter "*.mesh.2008058288"
+          if ($oldMeshes) {
+            Write-Warning "Detected pre-Sunbreak meshes (.mesh.2008058288). These were built for base Rise (v3.9) and may crash or fail to render on v16.0.1 (Sunbreak uses .mesh.2109148288)."
+          }
+
+          "stm_dir=$($stmDir.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Download MHR Tex Chopper (PC v0.7 & Switch v0.3.0)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "tools/pc", "tools/switch" | Out-Null
+          $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/AsteriskAmpersand/MHR_Tex_Chopper/releases"
+
+          function Get-Chopper {
+            param([string]$TagPattern, [string]$OutDir)
+            $rel = $releases | Where-Object { $_.tag_name -match $TagPattern } | Select-Object -First 1
+            if (-not $rel) {
+              Write-Error "Could not find MHR_Tex_Chopper release matching $TagPattern"
+              exit 1
+            }
+            $asset = $rel.assets | Where-Object { $_.name -match '\.(zip|7z|rar|exe)$' } | Select-Object -First 1
+            if (-not $asset) {
+              Write-Error "No downloadable asset found for $($rel.tag_name)"
+              exit 1
+            }
+            $dest = Join-Path $OutDir $asset.name
+            Write-Host "Downloading $($rel.tag_name): $($asset.name)"
+            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $dest
+            if ($dest -notmatch '\.exe$') {
+              7z x "$dest" -o"$OutDir" -y | Out-Null
+            }
+          }
+
+          Get-Chopper -TagPattern "0\.7" -OutDir "tools/pc"
+          Get-Chopper -TagPattern "0\.3" -OutDir "tools/switch"
+
+      - name: Convert PC textures (.tex.28) to Switch format
+        shell: pwsh
+        run: |
+          $stmDir = "${{ steps.extract.outputs.stm_dir }}"
+          $outNsw = Join-Path (Get-Location) "work/out/romfs/natives/NSW"
+          New-Item -ItemType Directory -Force -Path $outNsw | Out-Null
+
+          # Copy all loose files into romfs/natives/NSW
+          Copy-Item -Path "$stmDir\*" -Destination $outNsw -Recurse -Force
+
+          $pcExe = Get-ChildItem -Path "tools/pc" -Recurse -File -Filter "*.exe" | Select-Object -First 1
+          $swExe = Get-ChildItem -Path "tools/switch" -Recurse -File -Filter "*.exe" | Select-Object -First 1
+
+          if (-not $pcExe -or -not $swExe) {
+            Write-Error "Missing Tex Chopper executables. PC: $pcExe | Switch: $swExe"
+            exit 1
+          }
+
+          $texFiles = Get-ChildItem -Path $outNsw -Recurse -File -Filter "*.tex.28"
+          Write-Host "Found $($texFiles.Count) PC texture(s) to convert."
+
+          foreach ($tex in $texFiles) {
+            Write-Host "Converting: $($tex.Name)"
+            & $pcExe.FullName "$($tex.FullName)"
+
+            $ddsPath = $tex.FullName -replace '\.tex\.28$', '.dds'
+            if (-not (Test-Path $ddsPath)) {
+              Write-Warning "PC Tex Chopper did not produce .dds for $($tex.Name); keeping original."
+              continue
+            }
+
+            Remove-Item -Path $tex.FullName -Force
+            & $swExe.FullName "$ddsPath"
+
+            if (Test-Path $tex.FullName) {
+              Remove-Item -Path $ddsPath -Force
+            } else {
+              Write-Warning "Switch Tex Chopper did not regenerate $($tex.Name); check logs."
+            }
+          }
+
+      - name: Pack Switch romfs zip for mhrise-recomp
+        shell: pwsh
+        run: |
+          $outName = "${{ inputs.output_name }}".Trim()
+          if (-not $outName) { $outName = "mhr-switch-mod" }
+          $zipPath = Join-Path (Get-Location) "work/$outName.zip"
+          Push-Location "work/out"
+          7z a -tzip "$zipPath" "romfs" | Out-Null
+          Pop-Location
+          Write-Host "Created: $zipPath"
+
+      - name: Upload converted Switch mod artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.output_name || 'mhr-switch-mod' }}
+          path: work/*.zip
